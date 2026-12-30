@@ -16894,22 +16894,42 @@ var __py3 = (() => {
   function emby() {
     let host = "https://fe.atrct.cn:443", username = "5497062", password = "5497062Yy", token = "", user = "";
     const head = () => ({ "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", Referer: host + "/", "Accept-Language": "zh-CN,zh;q=0.9" });
-    async function login() {
-      try {
-        const r = await text(host + "/emby/Users/AuthenticateByName", { method: "POST", body: JSON.stringify({ Username: username, Pw: password }),
-          headers: { ...head(), "Content-Type": "application/json", "X-Emby-Authorization": 'Emby Client="TVBox", Device="Android", DeviceId="tvbox-emby-py", Version="1.0"' } });
-        const d = JSON.parse(r.text); token = d.AccessToken; user = d.User.Id;
-      } catch (e) { console.error("Emby登录失败, 请检查地址和账号密码:", e.message); }
+    // 登录复用: 每台设备有自己固定的 DeviceId, 令牌缓存到本地, 不重复登录
+    const fs = require("node:fs"), file = require("node:path").join(process.env.NODE_PATH || require("node:os").tmpdir(), "emby_session.json");
+    let saved = {}; try { saved = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch {}
+    const deviceId = saved.deviceId || "tvbox-" + crypto.randomBytes(8).toString("hex");
+    const tag = () => crypto.createHash("md5").update([host, username, password].join("|")).digest("hex");
+    const save = () => { try { fs.writeFileSync(file, JSON.stringify({ deviceId, tag: tag(), token, user })); } catch {} };
+    const auth = () => ({ ...head(), "X-Emby-Authorization": `Emby Client="TVBox", Device="Android", DeviceId="${deviceId}", Version="1.0"`, ...(token ? { "X-Emby-Token": token } : {}) });
+    let pending = null, logins = [];
+    async function doLogin() {
+      logins = logins.filter(x => now() - x < 600);
+      if (logins.length >= 3) throw new Error("10 分钟内已登录 3 次，请稍后再试");
+      logins.push(now());
+      token = user = "";
+      const r = await text(host + "/emby/Users/AuthenticateByName", { method: "POST", body: JSON.stringify({ Username: username, Pw: password }), headers: { ...auth(), "Content-Type": "application/json" } });
+      if (r.status >= 400) throw new Error("Emby登录失败: HTTP " + r.status);
+      const d = JSON.parse(r.text); token = d.AccessToken; user = d.User.Id; save();
     }
-    async function get(path, params = {}) {
-      if (!token) await login();
-      // path 里的 {u} 在登录后才替换
-      const url = () => host + path.replace("{u}", user) + "?" + qs({ ...params, ...(params.UserId !== void 0 ? { UserId: user } : {}), "X-Emby-Token": token });
-      let r = await text(url(), { headers: head() });
-      if (r.status === 401) { await login(); r = await text(url(), { headers: head() }); }
+    const login = () => pending ||= doLogin().finally(() => { pending = null; });
+    async function ensure() {
+      if (token && user) return;
+      if (saved.tag === tag() && saved.token && saved.user) { token = saved.token; user = saved.user; saved = {}; return; }
+      await login();
+    }
+    // 401 才重新登录; 429 等 2 秒重试一次
+    async function req(make, o = {}) {
+      await ensure();
+      const send = () => text(make(), { ...o, headers: { ...auth(), ...o.headers } });
+      const used = token;
+      let r = await send();
+      if (r.status === 401) { if (token === used) await login(); else await pending; r = await send(); }
+      else if (r.status === 429) { await sleep(2000); r = await send(); }
       if (r.status >= 400) throw new Error("Emby HTTP " + r.status);
       return JSON.parse(r.text);
     }
+    // {u} 和 UserId 在登录后才填入
+    const get = (path, params = {}) => req(() => host + path.replace("{u}", user) + "?" + qs({ ...params, ...(params.UserId !== void 0 ? { UserId: user } : {}) }));
     const pic = i => i.ImageTags?.Primary ? `${host}/emby/Items/${i.Id}/Images/Primary?maxWidth=400&tag=${i.ImageTags.Primary}&quality=90` : "";
     const videos = a => (a || []).map(i => ({ vod_id: i.Id, vod_name: i.Name || "", vod_pic: pic(i), vod_remarks: String(i.ProductionYear || "") }));
     const clean = n => String(n || "").replace(/#/g, "-").replace(/\$/g, "|").trim();
@@ -16932,6 +16952,7 @@ var __py3 = (() => {
       },
       async detail(vid) {
         const info = await get("/emby/Users/{u}/Items/" + vid);
+        if (!info.Id) return { list: [] };
         const plays = [];
         if (!info.IsFolder) plays.push(`${clean(info.Name)}$${info.Id}`);
         else if (info.Type === "Series") {
@@ -16947,13 +16968,13 @@ var __py3 = (() => {
         return { list: videos(d.Items), page: pg };
       },
       async play(id) {
-        if (!token) await login();
+        id = id.split("$").pop().split("@")[0].trim();
         let src = {};
         try {
-          const r = await text(`${host}/emby/Items/${id}/PlaybackInfo?` + qs({ UserId: user, IsPlayback: "false", AutoOpenLiveStream: "false", StartTimeTicks: 0, MaxStreamingBitrate: 7000000, "X-Emby-Token": token }), {
-            method: "POST", headers: { ...head(), "Content-Type": "application/json" },
-            body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [{ Container: "mp4,m4v,mkv,hls,webm", Type: "Video" }], TranscodingProfiles: [{ Container: "ts", Type: "Video", Protocol: "hls" }] } }) });
-          src = (JSON.parse(r.text).MediaSources || [{}])[0];
+          const d = await req(() => `${host}/emby/Items/${id}/PlaybackInfo?` + qs({ UserId: user, IsPlayback: "false", AutoOpenLiveStream: "false", StartTimeTicks: 0, MaxStreamingBitrate: 7000000 }), {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [{ Container: "mp4,m4v,mkv,hls,webm,mov,ts,avi,wmv,flv,mpg,mpeg,3gp", Type: "Video" }], TranscodingProfiles: [{ Container: "ts", Type: "Video", Protocol: "hls" }] } }) });
+          src = (d.MediaSources || [{}])[0];
         } catch (e) { console.error("Emby播放解析失败:", e.message); }
         let play = "";
         if (src.DirectStreamUrl) play = new URL(src.DirectStreamUrl, host + "/").href;
@@ -17465,7 +17486,431 @@ var __py3 = (() => {
     };
   }
 
+  /* ================= Y佬盘（库库光影 KuKuSpider v5） ================= */
+  function kuku(t) {
+    const fs = require("node:fs"), path = require("node:path"), os = require("node:os");
+    let HOSTS = ["https://kzzy.fun", "https://kkgy.cc"], host = HOSTS[0], imgfix = false, threads = 96, accel = true, cookies = { quark: "", uc: "" };
+    const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    const PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
+    const stateFile = path.join(process.env.NODE_PATH || os.tmpdir(), "kuku_state.json");
+    let jar = {}; try { jar = JSON.parse(fs.readFileSync(stateFile, "utf8")) || {}; } catch {}
+
+    /* ---- 站点访问（访问验证 + 域名回退） ---- */
+    async function hget(h, url, timeout) {
+      const ck = Object.entries(jar[h] || {}).map(([k, v]) => k + "=" + v).join("; ");
+      const r = await fetchRaw(url, { timeout, headers: { "User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", ...(ck ? { Cookie: ck } : {}) } });
+      for (const c of r.headers["set-cookie"] || []) { const m = /^([^=;]+)=([^;]*)/.exec(c); if (m) (jar[h] ||= {})[m[1].trim()] = m[2]; }
+      return { status: r.status, text: r.body.toString("utf8") };
+    }
+    const isGate = r => r.status === 403 || r.status === 521 || r.text.includes("正在验证访问环境") || (r.text.includes("__gate/verify") && r.text.length < 4000);
+    async function gate(h, page) {
+      const m = /var\s+TOKEN\s*=\s*"([^"]+)"/.exec(page); if (!m) return false;
+      const diff = +(/var\s+DIFF\s*=\s*(\d+)/.exec(page)?.[1] || 3), zero = "0".repeat(diff);
+      let n = 0; while (!crypto.createHash("sha256").update(m[1] + ":" + n).digest("hex").startsWith(zero)) n++;
+      const r = await hget(h, `${h}/__gate/verify?` + qs({ c: m[1], n }), 20000);
+      let ok; try { ok = !!JSON.parse(r.text).ok; } catch { ok = r.status === 200; }
+      if (ok) try { fs.writeFileSync(stateFile, JSON.stringify(jar)); } catch {}
+      return ok;
+    }
+    async function get(p, timeout = 20000) {
+      for (const h of [host, ...HOSTS.filter(x => x !== host)]) {
+        try {
+          let r = await hget(h, h + p, timeout);
+          if (isGate(r)) { if (!(await gate(h, r.text))) continue; r = await hget(h, h + p, timeout); }
+          if (isGate(r)) continue;
+          host = h; return r.text;
+        } catch {}
+      }
+      return "";
+    }
+
+    /* ---- 解析 ---- */
+    const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", middot: "·", hellip: "…", mdash: "—", ndash: "–", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”" };
+    const unesc = s => String(s || "").replace(/&(#x?[0-9a-fA-F]+|\w+);/g, (m, e) => { if (e[0] !== "#") return ENT[e] ?? m; const c = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return c <= 0x10ffff ? String.fromCodePoint(c) : m; });
+    const txt = s => unesc(String(s || "").replace(/<[^>]+>/g, "")).trim();
+    const poster = (d, id, size = 256) => `https://img.1234cdn.com/img/${d}/${id}/${size}.avif`;
+    function pickImg(block, d, id) {
+      for (const m of block.matchAll(/(?:data-src|data-original|src)\s*=\s*"([^"]+?\.(?:jpe?g|png|webp)(?:\?[^"]*)?)"/g)) {
+        const u = unesc(m[1]);
+        if (u.includes(id)) return u.startsWith("//") ? "https:" + u : u.startsWith("http") ? u : "https://img.1234cdn.com" + u;
+      }
+      const u = poster(d, id); return imgfix ? "https://wsrv.nl/?output=jpg&url=" + enc(u) : u;
+    }
+    function byClass(block, ...names) {
+      for (const n of names) {
+        const m = new RegExp(`<(\\w+)\\b[^>]*class="(?:[^"]*\\s)?${n}(?:\\s[^"]*)?"[^>]*>([\\s\\S]*?)</\\1>`).exec(block);
+        if (m && txt(m[2])) return txt(m[2]).replace(/\s+/g, " ");
+      }
+      return "";
+    }
+    function parseCards(h) {
+      const starts = new Map();
+      for (const m of h.matchAll(/href="(?:https?:\/\/[^/"]+)?\/father\/(mv|tv|ac)\/(\w+)[^"]*"/g)) {
+        const k = m[1] + "/" + m[2]; if (!starts.has(k)) starts.set(k, Math.max(0, h.lastIndexOf("<", m.index)));
+      }
+      const keys = [...starts.keys()], pos = [...starts.values(), h.length], out = [];
+      keys.forEach((k, i) => {
+        const [d, id] = k.split("/"), block = h.slice(pos[i], Math.min(pos[i + 1], pos[i] + 3000));
+        const name = byClass(block, "card__title", "rrow__title") || unesc(/(?:aria-label|title|alt)="([^"]+)"/.exec(block)?.[1] || "").trim();
+        if (name) out.push({ vod_id: k, vod_name: name, vod_pic: pickImg(block, d, id), vod_remarks: byClass(block, "card__meta", "rrow__meta").slice(0, 40), vod_year: "" });
+      });
+      return out;
+    }
+    function parseSearch(h) {
+      const heads = [];
+      for (const m of h.matchAll(/<(?:article|li|div)\b[^>]*>/g)) {
+        const d = /data-dir="(mv|tv|ac)"/.exec(m[0]), v = /data-id="(\w+)"/.exec(m[0]);
+        if (d && v) heads.push([m.index, d[1], v[1]]);
+      }
+      const out = [], seen = new Set();
+      heads.forEach(([start, d, id], i) => {
+        const block = h.slice(start, i + 1 < heads.length ? heads[i + 1][0] : start + 4000), name = byClass(block, "rrow__title", "card__title"), k = d + "/" + id;
+        if (!name || seen.has(k)) return;
+        seen.add(k);
+        out.push({ vod_id: k, vod_name: name, vod_pic: pickImg(block, d, id), vod_remarks: byClass(block, "rrow__meta", "rrow__desc").slice(0, 60), vod_year: "" });
+      });
+      return out.length ? out : parseCards(h);
+    }
+    function parseDetail(h) {
+      const info = {}, m = /<title>([\s\S]*?)<\/title>/.exec(h);
+      if (m) info.vod_name = txt(m[1]).replace(/\s*-\s*库库光影\s*$/, "");
+      const d = /name="description"\s+content="([^"]*)"/.exec(h); if (d) info.vod_content = unesc(d[1]).trim();
+      const y = /\((\d{4})\)/.exec(info.vod_name || "");
+      if (y) { info.vod_year = y[1]; info.vod_name = info.vod_name.split(y[0]).join("").trim(); }
+      const tags = [...h.matchAll(/class="meta__item"[^>]*>([\s\S]*?)<\//g)].map(x => txt(x[1])).filter(Boolean);
+      if (tags.length) info.vod_remarks = tags.join(" · ").slice(0, 80);
+      info._minutes = +(/(?<!\d)(\d{2,3})\s*分钟/.exec(h.replace(/<[^>]+>/g, " "))?.[1] || 0);
+      return info;
+    }
+    function parseResources(j) {
+      const g = {}; if (!j || j.code !== 200) return g;
+      for (const it of j.data?.pan || []) {
+        const name = it.pan || "网盘"; let url = String(it.url || "").trim(); if (!url) continue;
+        url = unesc(url).split("#")[0];
+        if (it.code && !url.includes("pwd=")) url += (url.includes("?") ? "&" : "?") + "pwd=" + it.code;
+        (g[name] ||= []).push({ title: String(it.title || "").trim(), url });
+      }
+      return g;
+    }
+
+    /* ---- 排版 ---- */
+    const rank = s => { s = String(s || "").toLowerCase(); return /2160p|4k|uhd/.test(s) ? [4, "4K"] : /1080[pi]/.test(s) ? [3, "1080P"] : s.includes("720p") ? [2, "720P"] : [1, ""]; };
+    function epNo(name) {
+      const n = String(name || "").replace(/\.(mp4|mkv|avi|ts|mov|m4v|flv|wmv|webm|rmvb|m2ts|iso)$/i, "");
+      let m = /[Ss](\d{1,2})[ ._-]?[Ee][Pp]?(\d{1,4})/.exec(n); if (m) return [+m[1], +m[2]];
+      const s = /第\s*(\d{1,2})\s*季|(?<![A-Za-z])[Ss](\d{1,2})(?!\d)/.exec(n), season = s ? +(s[1] || s[2]) : 1;
+      m = /第\s*(\d{1,4})\s*[集话話期]/.exec(n) || /(?<![A-Za-z])[Ee][Pp]?[ ._]?(\d{1,4})(?!\d)/.exec(n) || /^\D{0,2}(\d{1,3})(?![\dKkPp])/.exec(n) || /\[(\d{1,3})\]/.exec(n);
+      return m ? [season, +m[1]] : null;
+    }
+    const sizeStr = v => !v ? "" : v / 1073741824 >= 1 ? (v / 1073741824).toFixed(1) + "GB" : Math.floor(v / 1048576) + "MB";
+    const clean = (s, n = 60) => String(s || "").replace(/[\s$#|]+/g, " ").trim().slice(0, n);
+    function quality(s) {
+      const x = String(s || "").toLowerCase(), q = [rank(x)[1]];
+      for (const [re, n] of [[/remux/, "REMUX"], [/原盘|blu-?ray.*(avc|hevc)/, "原盘"], [/杜比视界|dolby.?vision|(?<![a-z])dv(?![a-z])|dovi/, "杜比视界"], [/hdr/, "HDR"], [/60帧|60fps/, "60帧"]]) if (re.test(x)) q.push(n);
+      return q.filter(Boolean).join(" ");
+    }
+    function fileLabel(f, share, minutes) {
+      const name = f.file_name || "", size = +f.size || 0, dur = +f.duration || 0;
+      const rate = size && dur > 60 ? (size * 8 / dur / 1e6).toFixed(1) + "Mbps" : size && minutes ? "约" + Math.round(size * 8 / (minutes * 60) / 1e6) + "Mbps" : "";
+      let q = quality(name); if (!rank(name)[1]) q = (rank(share)[1] + " " + q).trim();
+      return clean([q || "画质未标", sizeStr(size), rate].filter(Boolean).join(" · ") + " · " + clean(name, 30), 80);
+    }
+    const cmpEp = (a, b) => (a ? 0 : 1) - (b ? 0 : 1) || (a && b ? a[0] - b[0] || a[1] - b[1] : 0);
+    const sortItems = (items, series) => [...items].sort((a, b) => (series ? cmpEp(epNo(a.title), epNo(b.title)) : 0) || rank(b.title)[0] - rank(a.title)[0]);
+    function label(i, it, series) {
+      const parts = [String(i + 1).padStart(2, "0")], ep = series ? epNo(it.title) : null;
+      if (ep) parts.push(`S${String(ep[0]).padStart(2, "0")}E${String(ep[1]).padStart(2, "0")}`);
+      parts.push(rank(it.title)[1], clean(it.title, 30));
+      return clean(parts.filter(Boolean).join(" · "), 70);
+    }
+
+    /* ---- 夸克 / UC 游客接口 ---- */
+    const DRV = {
+      "夸克": { kind: "quark", api: "https://drive-pc.quark.cn", web: "https://pan.quark.cn", list: "ucpro", dl: "pc" },
+      "UC": { kind: "uc", api: "https://pc-api.uc.cn", web: "https://drive.uc.cn", list: "UCBrowser", dl: "UCBrowser" }
+    };
+    async function pan(d, p, body) {
+      const h = { "User-Agent": PC_UA, "Accept-Encoding": "identity", Referer: d.web };
+      if (body) h["Content-Type"] = "application/json; charset=utf-8";
+      if (cookies[d.kind]) h.Cookie = cookies[d.kind];
+      try { return JSON.parse((await text(d.api + p, { method: body ? "POST" : "GET", headers: h, body: body && JSON.stringify(body), timeout: 20000 })).text) || {}; } catch { return {}; }
+    }
+    const isVideo = f => /\.(mp4|mkv|avi|ts|mov|m4v|flv|wmv|webm|rmvb|m2ts|iso)$/i.test(f.file_name || f.name || "");
+    async function listVideos(d, share, max = 60) {
+      const m = /\/s\/([0-9A-Za-z]+)/.exec(share || ""); if (!m) return { vids: [] };
+      const pwd = m[1], code = /[?&](?:pwd|password)=([0-9A-Za-z]{4})/.exec(share)?.[1] || "";
+      const stoken = (await pan(d, "/1/clouddrive/share/sharepage/token?__t=" + Date.now(), { pwd_id: pwd, passcode: code })).data?.stoken;
+      if (!stoken) return { vids: [], pwd };
+      const vids = [], dirs = ["0"];
+      for (let seen = 0; dirs.length && seen < 12; seen++) {
+        const dir = dirs.shift();
+        for (let page = 1; ; page++) {
+          const items = (await pan(d, "/1/clouddrive/share/sharepage/detail?" + qs({ pr: d.list, fr: "pc", pwd_id: pwd, stoken, pdir_fid: dir, force: 0, _page: page, _size: 50, _sort: "file_type:asc,file_name:asc" }))).data?.list || [];
+          for (const it of items) {
+            if (it.dir) dirs.push(it.fid);
+            else if (it.file && ([1, 2].includes(it.category) || isVideo(it))) { vids.push(it); if (vids.length >= max) return { vids, pwd, stoken }; }
+          }
+          if (items.length < 50) break;
+        }
+      }
+      return { vids, pwd, stoken };
+    }
+    async function freshLink(d, share, fid) {
+      const { vids, pwd, stoken } = await listVideos(d, share, 200);
+      const target = fid ? vids.find(x => x.fid === fid) : [...vids].sort((a, b) => (+b.size || 0) - (+a.size || 0))[0];
+      if (!target) return null;
+      const info = (await pan(d, `/1/clouddrive/file/download?pr=${d.dl}&fr=wechat`, { fids: [target.fid], fids_token: [target.share_fid_token || ""], pwd_id: pwd, stoken, speedup_session: "" })).data?.[0];
+      const url = info?.download_url; if (!url) return null;
+      const header = { "User-Agent": PC_UA, "Accept-Encoding": "identity", Referer: d.kind === "uc" ? url + "\\" : d.web };
+      if (d.kind !== "uc" && cookies[d.kind]) header.Cookie = cookies[d.kind];
+      return { url, header, size: +info.size || +target.size || 0 };
+    }
+
+    /* ---- 夸克并发代理：64KB 小块、有序输出、慢块补拉、跨请求缓存 ---- */
+    const B = 65536, READAHEAD = 8, HEDGE = 1.5, MAX_RESCUE = 4, CACHE = 64 * 1024 * 1024;
+    const items = new Map(); let seq = 0;
+    function register(link, refresh) {
+      const sid = (++seq * 2654435761 >>> 0).toString(16).padStart(8, "0");
+      items.set(sid, { url: link.url, headers: link.header, size: link.size, refresh, shift: 0, ctype: "", cache: new Map(), bytes: 0, played: 0, state: null, at: 0 });
+      // 每条最多缓存 64MB，只保留最近几条的缓存
+      const keys = [...items.keys()];
+      for (const k of keys.slice(0, -3)) { const o = items.get(k); o.cache.clear(); o.bytes = 0; }
+      if (keys.length > 96) for (const k of keys.slice(0, 48)) items.delete(k);
+      return sid;
+    }
+    function refreshLink(it) {
+      if (it.refreshing) return it.refreshing;
+      if (now() - it.at < 15) return Promise.resolve(!!it.url);
+      it.at = now();
+      return it.refreshing = (async () => {
+        try { const l = await it.refresh(); if (l) { it.url = l.url; it.headers = l.header; return true; } } catch {}
+        return false;
+      })().finally(() => { it.refreshing = null; });
+    }
+    async function block(it, start, end) {
+      const want = end - start + 1, expected = start + it.shift;
+      for (let a = 0; a < 3; a++) {
+        let res;
+        try {
+          res = await open(it.url, { headers: { ...it.headers, Range: `bytes=${expected}-${end + it.shift}` }, timeout: 30000, total: 45000 });
+          const status = res.statusCode;
+          if (status === 429 || status === 503) { res.resume(); if (a < 2) { await sleep(Math.min(5000, Math.max(500 * (a + 1), (+res.headers["retry-after"] || 0) * 1000))); continue; } return null; }
+          if (status !== 206) { res.destroy(); if ([401, 403, 410, 412].includes(status) && await refreshLink(it)) continue; return null; }
+          const m = /^bytes\s+(\d+)-/i.exec(res.headers["content-range"] || "");
+          if (!m || +m[1] !== expected) { res.destroy(); return null; }
+          const chunks = []; let got = 0;
+          for await (const c of res) { chunks.push(c); got += c.length; }
+          if (got >= want) return Buffer.concat(chunks).subarray(0, want);
+        } catch { res?.destroy(); }
+      }
+      return null;
+    }
+    function sniffHead(head, url) {
+      let i = head.indexOf(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])), j = head.indexOf("ftyp");
+      if (i >= 48) i = -1;
+      if (j >= 48 || (j >= 4 && !(head.readUInt32BE(j - 4) >= 8 && head.readUInt32BE(j - 4) <= 64))) j = -1;
+      if (i >= 0 && (j < 4 || i <= j - 4)) return [i, "video/x-matroska"];
+      if (j >= 4) return [j - 4, head.toString("latin1", j + 4, j + 6) === "qt" ? "video/quicktime" : "video/mp4"];
+      if (head.toString("latin1", 0, 3) === "FLV") return [0, "video/x-flv"];
+      if (head.length >= 377 && head[0] === 71 && head[188] === 71 && head[376] === 71) return [0, "video/mp2t"];
+      const ext = (url.split("?")[0].match(/\.[a-z0-9]+$/i) || [""])[0].toLowerCase();
+      return [0, { ".mkv": "video/x-matroska", ".flv": "video/x-flv", ".ts": "video/mp2t", ".avi": "video/x-msvideo", ".mov": "video/quicktime" }[ext] || "video/mp4"];
+    }
+    const cachePut = (it, i, data) => {
+      if (i < it.played || it.cache.has(i)) return;
+      it.cache.set(i, data); it.bytes += data.length;
+      for (const [k, v] of it.cache) { if (it.bytes <= CACHE || it.cache.size <= 1) break; it.cache.delete(k); it.bytes -= v.length; }
+    };
+    async function pump(it, res, start, end) {
+      const first = Math.floor(start / B), n = Math.floor(end / B) - first + 1, total = it.size - it.shift, prefetch = threads * READAHEAD;
+      const done = new Set(), active = new Map();
+      let next = 0, claim = 0, rescues = 0, running = 0, waiter = null;
+      const state = { stop: false, gone: false, wake: () => { const w = waiter; waiter = null; w?.(); } };
+      it.state?.(); // 停掉旧位置的预读
+      it.state = () => { state.stop = true; state.wake(); };
+      it.played = first < it.played ? first : it.played;
+      for (const [k, v] of it.cache) if (k < it.played) { it.cache.delete(k); it.bytes -= v.length; }
+      const launch = (i, rescued) => {
+        running++;
+        const g = first + i, s = g * B;
+        block(it, s, Math.min(total - 1, s + B - 1)).then(data => {
+          running--; if (rescued) rescues--;
+          if (data) cachePut(it, g, data);
+          const meta = active.get(i); if (meta) meta.running--;
+          if (!done.has(i)) {
+            if (data) { done.add(i); active.delete(i); }
+            else if (meta && meta.running <= 0) { done.add(i); active.delete(i); }
+          }
+          fill(); state.wake();
+        });
+      };
+      function fill() {
+        while (!state.stop && running < threads) {
+          if (claim < n && claim < next + prefetch) {
+            const i = claim++;
+            if (it.cache.has(first + i)) { done.add(i); continue; }
+            active.set(i, { running: 1, started: now(), retried: false }); launch(i, false); continue;
+          }
+          if (rescues >= MAX_RESCUE) break;
+          let slow = -1;
+          for (const [i, m] of active) if (i >= next && !m.retried && now() - m.started >= HEDGE && (slow < 0 || i < slow)) slow = i;
+          if (slow < 0) break;
+          const m = active.get(slow); m.retried = true; m.running++; rescues++; launch(slow, true);
+        }
+      }
+      const tick = setInterval(() => { fill(); state.wake(); }, 300);
+      res.on("close", () => { state.gone = true; state.wake(); });
+      fill();
+      try {
+        while (next < n && !state.stop && !state.gone) {
+          const g = first + next, data = it.cache.get(g);
+          if (!data) {
+            if (done.has(next)) break; // 所有尝试失败，不写错位数据
+            await new Promise(r => { waiter = r; });
+            continue;
+          }
+          next++;
+          const bs = g * B, a = Math.max(start, bs), z = Math.min(end, bs + data.length - 1);
+          if (z < a) break;
+          if (!res.write(data.subarray(a - bs, z - bs + 1)) && !state.gone) await new Promise(r => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); });
+          if (!state.gone) { it.cache.delete(g); it.bytes -= data.length; it.played = Math.max(it.played, g + 1); }
+          fill();
+        }
+      } finally {
+        if (state.gone && !state.stop && next < n) {
+          // 播放器断开：把当前预读窗口补齐，下次请求直接命中
+          claim < n && fill();
+          const t0 = now(); while (active.size && !state.stop && now() - t0 < 30) await sleep(300);
+        }
+        state.stop = true; clearInterval(tick);
+        if (!res.destroyed) next >= n ? res.end() : res.destroy();
+      }
+    }
+    async function serve(req, reply) {
+      const it = items.get(req.params.sid);
+      if (!it) return reply.code(404).send("");
+      const total = it.size - it.shift;
+      if (total <= 0) return reply.code(502).send("");
+      const hdr = req.headers.range || "", m = /bytes=(\d*)-(\d*)/.exec(hdr);
+      let start = 0, end = total - 1;
+      if (m) { if (!m[1] && m[2]) start = Math.max(0, total - +m[2]); else { start = +m[1] || 0; if (m[2]) end = +m[2]; } }
+      end = Math.max(start, Math.min(end, total - 1));
+      if (start >= total) return reply.code(416).header("Content-Range", "bytes */" + total).send("");
+      reply.hijack();
+      const res = reply.raw;
+      res.writeHead(hdr ? 206 : 200, { "Content-Type": it.ctype, "Accept-Ranges": "bytes", "Content-Length": end - start + 1, ...(hdr ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}) });
+      if (req.method === "HEAD") return res.end();
+      pump(it, res, start, end).catch(() => res.destroy());
+    }
+    t.route({ method: ["GET", "HEAD"], url: "/s/:sid", exposeHeadRoute: false, handler: serve });
+
+    /* ---- 接口 ---- */
+    const DIRS = [["mv", "电影"], ["tv", "剧集"], ["ac", "动漫"]];
+    async function homeList() {
+      const first = parseCards(await get("/father", 8000)); // 先过一次访问验证，再并发
+      const rest = await Promise.all(DIRS.map(async ([d]) => parseCards(await get(`/father/list?dir=${d}&page=1`, 8000))));
+      const list = [], seen = new Set();
+      for (const v of [...first.slice(0, 24), ...rest.flatMap(x => x.slice(0, 12))]) if (!seen.has(v.vod_id)) { seen.add(v.vod_id); list.push(v); }
+      return list;
+    }
+    const played = new Map();
+    return {
+      init(x) {
+        let c = {}; try { c = typeof x === "object" ? x : JSON.parse(x); } catch {}
+        const h = String(c.host || "").trim().replace(/\/+$/, ""); if (h) { host = h; HOSTS = [h, ...HOSTS.filter(v => v !== h)]; }
+        imgfix = ["1", "true"].includes(String(c.imgfix));
+        threads = Math.max(8, Math.min(96, parseInt(c.qthread, 10) || 96));
+        accel = !["0", "false", "no", ""].includes(String(c.qaccel ?? "1").toLowerCase());
+        cookies = { quark: c.cookie_quark || "", uc: c.cookie_uc || "" };
+      },
+      async home() {
+        return { class: [...DIRS, ["hot", "热门"]].map(([type_id, type_name]) => ({ type_id, type_name })), filters: {}, list: await homeList() };
+      },
+      async category(tid, pg) {
+        const list = parseCards(await get(tid === "hot" ? `/father/hot?dir=mv&page=${pg}` : `/father/list?dir=${enc(tid)}&page=${pg}`));
+        const pc = list.length >= 40 ? 9999 : pg;
+        return { page: pg, pagecount: pc, limit: list.length, total: pc < 9999 ? pc * 48 : 999999, list };
+      },
+      async detail(vid) {
+        const [d, id] = vid.includes("/") ? vid.split("/") : ["mv", vid];
+        const info = parseDetail(await get(`/father/${d}/${id}`));
+        info.vod_pic = poster(d, id, 512); info.vod_id = d + "/" + id;
+        let j = null; try { j = JSON.parse(await get(`/api/father/resources?dir=${d}&id=${id}`)); } catch {}
+        const groups = parseResources(j), series = d === "tv" || d === "ac", minutes = info._minutes; delete info._minutes;
+        const deadline = sleep(10000);
+        const jobs = Object.entries(DRV).map(([name, drv]) => {
+          const list = sortItems(groups[name] || [], series), got = [];
+          const all = Promise.all(list.slice(0, 6).map(async (it, i) => {
+            const { vids } = await listVideos(drv, it.url, series ? 200 : 60);
+            if (!series) { got[i] = vids; return; }
+            const rows = vids.map(f => ({ ep: epNo(f.file_name), name: f.file_name || "", f }))
+              .sort((a, b) => cmpEp(a.ep, b.ep) || a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
+            const multi = new Set(rows.filter(r => r.ep).map(r => r.ep[0])).size > 1;
+            got[i] = rows.map(({ ep, name: fn, f }) => {
+              const size = +f.size || 0, dur = +f.duration || 0;
+              const lab = ep ? (multi ? `S${String(ep[0]).padStart(2, "0")} ` : "") + `第${String(ep[1]).padStart(2, "0")}集` : clean(fn, 40);
+              const extra = [quality(fn), sizeStr(size), size && dur > 60 ? (size * 8 / dur / 1e6).toFixed(1) + "Mbps" : ""].filter(Boolean).join(" ");
+              return clean(`${lab} ${extra}`, 80) + `$${name}|${it.url}|${f.fid}`;
+            });
+          }).map(p => p.catch(() => {})));
+          return { name, list, got, wait: Promise.race([all, deadline]) };
+        });
+        const froms = [], urls = [];
+        for (const { name, list, got, wait } of jobs) {
+          if (!list.length) continue;
+          await wait;
+          const snap = list.map((_, i) => got[i]);
+          const eps = list.filter((_, i) => !snap[i]?.length).slice(0, 40).map((it, i) => `${label(i, it, series)}$${name}|${it.url}`);
+          if (series) {
+            snap.filter(g => g?.length).sort((a, b) => b.length - a.length).forEach((line, i) => { froms.push(`${name}${i + 1}(${line.length}集)`); urls.push(line.join("#")); });
+            if (eps.length) { froms.push(name + "·其他"); urls.push(eps.join("#")); }
+            continue;
+          }
+          let files = snap.flatMap((g, i) => (g || []).map(f => [f, list[i]]));
+          if (files.some(([f]) => f.size > 314572800)) files = files.filter(([f]) => f.size > 314572800);
+          files.sort((a, b) => rank((b[0].file_name || "") + " " + b[1].title)[0] - rank((a[0].file_name || "") + " " + a[1].title)[0] || (+b[0].size || 0) - (+a[0].size || 0));
+          const seen = new Set(), rows = [];
+          for (const [f, it] of files) {
+            const k = f.file_name + "|" + f.size; if (seen.has(k)) continue;
+            seen.add(k); rows.push(`${fileLabel(f, it.title, minutes)}$${name}|${it.url}|${f.fid}`);
+          }
+          froms.push(name); urls.push([...rows, ...eps].join("#"));
+        }
+        if (!froms.length) { froms.push("暂无资源"); urls.push(""); }
+        return { list: [{ ...info, vod_content: info.vod_content || "", vod_play_from: froms.join("$$$"), vod_play_url: urls.join("$$$") }] };
+      },
+      async search(key, pg) {
+        key = key.trim();
+        const base = key.replace(/\s*(第[一二三四五六七八九十\d]+[季部]|[(（]\d{4}[)）])\s*/g, " ").trim();
+        const words = [...new Set([key, base, base.split(/[\s:：·]+/)[0]].filter(w => w && (w.length >= 2 || w === key)))];
+        let list = [];
+        for (const w of words) { list = parseSearch(await get(`/father/search?q=${enc(w)}&page=${pg}`, 8000)); if (list.length) break; }
+        return { list, page: pg };
+      },
+      async play(id) {
+        const [kind, share = "", fid] = id.split("|"), drv = DRV[kind];
+        let link = null;
+        if (drv) {
+          const hit = played.get(id);
+          if (hit && now() - hit[0] < 300) link = hit[1];
+          else { link = await freshLink(drv, share, fid); if (link) { played.set(id, [now(), link]); if (played.size > 200) played.delete(played.keys().next().value); } }
+        }
+        if (!link) return { parse: 0, playUrl: "", jx: 0, url: share, header: { "User-Agent": UA } };
+        if (kind === "夸克" && accel && link.size > 0) {
+          const sid = register(link, () => freshLink(drv, share, fid)), it = items.get(sid);
+          const head = await block(it, 0, Math.min(511, link.size - 1)); // 自检 + 嗅探真实格式
+          if (head) {
+            [it.shift, it.ctype] = sniffHead(head, it.url);
+            return { parse: 0, playUrl: "", jx: 0, url: `http://127.0.0.1:${t.server.address().port}${t.prefix}/s/${sid}`, header: { "User-Agent": PC_UA } };
+          }
+          items.delete(sid);
+        }
+        return { parse: 0, playUrl: "", jx: 0, url: link.url, header: link.header };
+      }
+    };
+  }
+
   const mod = (key, name, make) => ({ meta: { key, name, type: 3 }, api: async t => routes(t, make(t)) });
-  return [mod("lewaemby", "emby", emby), mod("yingtanpy", "影探", yingtan), mod("mino4k", "MiNO秒播4K", mino)];
+  return [mod("lewaemby", "emby", emby), mod("yingtanpy", "影探", yingtan), mod("mino4k", "MiNO秒播4K", mino), mod("ylaopan", "Y佬盘", kuku)];
 })();
 /*__PY3_END__*/
