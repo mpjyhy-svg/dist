@@ -16894,42 +16894,22 @@ var __py3 = (() => {
   function emby() {
     let host = "https://fe.atrct.cn:443", username = "5497062", password = "5497062Yy", token = "", user = "";
     const head = () => ({ "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", Referer: host + "/", "Accept-Language": "zh-CN,zh;q=0.9" });
-    // 登录复用: 每台设备有自己固定的 DeviceId, 令牌缓存到本地, 不重复登录
-    const fs = require("node:fs"), file = require("node:path").join(process.env.NODE_PATH || require("node:os").tmpdir(), "emby_session.json");
-    let saved = {}; try { saved = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch {}
-    const deviceId = saved.deviceId || "tvbox-" + crypto.randomBytes(8).toString("hex");
-    const tag = () => crypto.createHash("md5").update([host, username, password].join("|")).digest("hex");
-    const save = () => { try { fs.writeFileSync(file, JSON.stringify({ deviceId, tag: tag(), token, user })); } catch {} };
-    const auth = () => ({ ...head(), "X-Emby-Authorization": `Emby Client="TVBox", Device="Android", DeviceId="${deviceId}", Version="1.0"`, ...(token ? { "X-Emby-Token": token } : {}) });
-    let pending = null, logins = [];
-    async function doLogin() {
-      logins = logins.filter(x => now() - x < 600);
-      if (logins.length >= 3) throw new Error("10 分钟内已登录 3 次，请稍后再试");
-      logins.push(now());
-      token = user = "";
-      const r = await text(host + "/emby/Users/AuthenticateByName", { method: "POST", body: JSON.stringify({ Username: username, Pw: password }), headers: { ...auth(), "Content-Type": "application/json" } });
-      if (r.status >= 400) throw new Error("Emby登录失败: HTTP " + r.status);
-      const d = JSON.parse(r.text); token = d.AccessToken; user = d.User.Id; save();
+    async function login() {
+      try {
+        const r = await text(host + "/emby/Users/AuthenticateByName", { method: "POST", body: JSON.stringify({ Username: username, Pw: password }),
+          headers: { ...head(), "Content-Type": "application/json", "X-Emby-Authorization": 'Emby Client="TVBox", Device="Android", DeviceId="tvbox-emby-py", Version="1.0"' } });
+        const d = JSON.parse(r.text); token = d.AccessToken; user = d.User.Id;
+      } catch (e) { console.error("Emby登录失败, 请检查地址和账号密码:", e.message); }
     }
-    const login = () => pending ||= doLogin().finally(() => { pending = null; });
-    async function ensure() {
-      if (token && user) return;
-      if (saved.tag === tag() && saved.token && saved.user) { token = saved.token; user = saved.user; saved = {}; return; }
-      await login();
-    }
-    // 401 才重新登录; 429 等 2 秒重试一次
-    async function req(make, o = {}) {
-      await ensure();
-      const send = () => text(make(), { ...o, headers: { ...auth(), ...o.headers } });
-      const used = token;
-      let r = await send();
-      if (r.status === 401) { if (token === used) await login(); else await pending; r = await send(); }
-      else if (r.status === 429) { await sleep(2000); r = await send(); }
+    async function get(path, params = {}) {
+      if (!token) await login();
+      // path 里的 {u} 在登录后才替换
+      const url = () => host + path.replace("{u}", user) + "?" + qs({ ...params, ...(params.UserId !== void 0 ? { UserId: user } : {}), "X-Emby-Token": token });
+      let r = await text(url(), { headers: head() });
+      if (r.status === 401) { await login(); r = await text(url(), { headers: head() }); }
       if (r.status >= 400) throw new Error("Emby HTTP " + r.status);
       return JSON.parse(r.text);
     }
-    // {u} 和 UserId 在登录后才填入
-    const get = (path, params = {}) => req(() => host + path.replace("{u}", user) + "?" + qs({ ...params, ...(params.UserId !== void 0 ? { UserId: user } : {}) }));
     const pic = i => i.ImageTags?.Primary ? `${host}/emby/Items/${i.Id}/Images/Primary?maxWidth=400&tag=${i.ImageTags.Primary}&quality=90` : "";
     const videos = a => (a || []).map(i => ({ vod_id: i.Id, vod_name: i.Name || "", vod_pic: pic(i), vod_remarks: String(i.ProductionYear || "") }));
     const clean = n => String(n || "").replace(/#/g, "-").replace(/\$/g, "|").trim();
@@ -16952,7 +16932,6 @@ var __py3 = (() => {
       },
       async detail(vid) {
         const info = await get("/emby/Users/{u}/Items/" + vid);
-        if (!info.Id) return { list: [] };
         const plays = [];
         if (!info.IsFolder) plays.push(`${clean(info.Name)}$${info.Id}`);
         else if (info.Type === "Series") {
@@ -16968,13 +16947,13 @@ var __py3 = (() => {
         return { list: videos(d.Items), page: pg };
       },
       async play(id) {
-        id = id.split("$").pop().split("@")[0].trim();
+        if (!token) await login();
         let src = {};
         try {
-          const d = await req(() => `${host}/emby/Items/${id}/PlaybackInfo?` + qs({ UserId: user, IsPlayback: "false", AutoOpenLiveStream: "false", StartTimeTicks: 0, MaxStreamingBitrate: 7000000 }), {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [{ Container: "mp4,m4v,mkv,hls,webm,mov,ts,avi,wmv,flv,mpg,mpeg,3gp", Type: "Video" }], TranscodingProfiles: [{ Container: "ts", Type: "Video", Protocol: "hls" }] } }) });
-          src = (d.MediaSources || [{}])[0];
+          const r = await text(`${host}/emby/Items/${id}/PlaybackInfo?` + qs({ UserId: user, IsPlayback: "false", AutoOpenLiveStream: "false", StartTimeTicks: 0, MaxStreamingBitrate: 7000000, "X-Emby-Token": token }), {
+            method: "POST", headers: { ...head(), "Content-Type": "application/json" },
+            body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [{ Container: "mp4,m4v,mkv,hls,webm", Type: "Video" }], TranscodingProfiles: [{ Container: "ts", Type: "Video", Protocol: "hls" }] } }) });
+          src = (JSON.parse(r.text).MediaSources || [{}])[0];
         } catch (e) { console.error("Emby播放解析失败:", e.message); }
         let play = "";
         if (src.DirectStreamUrl) play = new URL(src.DirectStreamUrl, host + "/").href;
